@@ -1,0 +1,24 @@
+[Unit]
+Description=Polymarket BTC-5m shadow trader (read-only, no orders)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pm
+Group=pm
+WorkingDirectory=/opt/pm/data_source_probe/shadow
+Environment=PYTHONUNBUFFERED=1
+Environment=SHADOW_HOME=/opt/pm
+ExecStart=/opt/pm/venv/bin/python daemon.py
+Restart=always
+RestartSec=10
+# 网络抖动/API 超时都不该让进程退出；真的崩了 10 秒后拉起
+TimeoutStopSec=20
+KillSignal=SIGINT
+# 日志同时进 journald（文件日志在 shadow/logs/ 下按 10MB×5 轮转）
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

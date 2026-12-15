@@ -1,0 +1,9 @@
+# 影子守护进程运行时依赖
+# 只需「能反序列化 joblib 模型」即可。训练环境是 lightgbm 4.7 / sklearn 1.10 / pandas 3.x，
+# 若你的 pip 源上还没有这些精确版本，下面的下限范围同样可以加载模型（可能有一条版本告警）。
+lightgbm>=4.5,<5
+scikit-learn>=1.3,<2
+pandas>=2.2
+numpy>=1.26
+joblib>=1.3
+websockets>=12
