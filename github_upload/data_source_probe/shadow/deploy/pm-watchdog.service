@@ -1,6 +1,0 @@
-[Unit]
-Description=Polymarket shadow trader watchdog
-
-[Service]
-Type=oneshot
-ExecStart=/usr/local/bin/pm-watchdog.sh

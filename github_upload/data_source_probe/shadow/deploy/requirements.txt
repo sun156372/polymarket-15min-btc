@@ -1,8 +1,0 @@
-# 影子守护进程的运行时依赖（Linux 云服务器）
-# 版本与训练/回测环境一致，避免 joblib 反序列化时 sklearn/lightgbm 版本告警或行为漂移
-lightgbm==4.7.0
-scikit-learn==1.10.0
-pandas==3.1.2
-numpy==2.5.5
-joblib==1.6.0
-websockets==17.4
