@@ -1,0 +1,510 @@
+"""影子交易守护进程：实时特征 → 模型概率 → 模拟成交 → 60 秒后结算，全程落 SQLite。
+
+用法：
+    python daemon.py --minutes 240          # 跑 4 小时
+    python daemon.py --minutes 5 --verbose  # 冒烟测试
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import math
+import sys
+import time
+import traceback
+from dataclasses import dataclass, field
+from pathlib import Path
+
+_HERE = Path(__file__).resolve().parent
+if str(_HERE) not in sys.path:                 # 允许从任意目录 `python shadow/daemon.py` 或 `python -m`
+    sys.path.insert(0, str(_HERE))
+
+import numpy as np  # noqa: E402
+
+from common import (DB_PATH, EDGE_MIN, ENTRY_SFO_MAX, FEE_RATE, HOLD_S, LOG_DIR,  # noqa: E402
+                    MIN_ASK_SIZE, SLOT_S, TICK, TRADES, WS_MARKET, load_model,
+                    setup_log, to_thread)
+from live import Book, Market, Tape, _get_json, discover, features  # noqa: E402
+from refs import RefSeries, refs_loop  # noqa: E402
+from store import Store  # noqa: E402
+from strategy_lag import LagStrategy  # noqa: E402
+
+log = setup_log("shadow")
+
+FEATS_ORDER: list[str] = []          # 由模型元数据填充
+P_THR = 0.5
+QTY = 50.0
+
+
+@dataclass
+class Pending:
+    sid: int
+    token: str
+    expect: float
+    deadline: float
+    latency_ms: float
+
+
+@dataclass
+class Position:
+    sid: int
+    token: str
+    outcome: str
+    entry: float
+    entry_ts: int
+    qty: float
+    bid_best: float = 0.0
+    bid_worst: float = 1.0
+    path: list = field(default_factory=list)
+
+
+class Engine:
+    def __init__(self, model, meta, store: Store, books: dict[str, Book], tape: Tape,
+                 qty: float = 50.0, edge_min: float = EDGE_MIN) -> None:
+        global FEATS_ORDER, P_THR
+        FEATS_ORDER = meta["feats"]
+        P_THR = float(getattr(__import__("common"), "P_THR_OVERRIDE", 0.0) or meta.get("p_thr_95", 0.70))
+        self.model = model
+        self.meta = meta
+        self.store = store
+        self.books = books
+        self.tape = tape
+        self.refs = RefSeries()
+        self.lag = LagStrategy(store, qty=qty)
+        self.qty = qty
+        self.edge_min = edge_min
+        self.market: Market | None = None
+        self.pending: dict[int, Pending] = {}
+        self.positions: dict[str, Position] = {}
+        self.n_sig = self.n_fill = self.n_closed = 0
+        self.watch = {"tick": 0, "feat_ok": 0, "p_pass": 0, "edge_pass": 0, "size_pass": 0,
+                      "p_max": 0.0, "t0": time.time()}
+
+    # ------------------------------------------------------------ 工具
+    def _book(self, tok: str) -> Book:
+        return self.books.setdefault(tok, Book())
+
+    def _feat_vec(self, f: dict) -> np.ndarray:
+        return np.array([[f.get(k, float("nan")) for k in FEATS_ORDER]], dtype=float)
+
+    # ------------------------------------------------------------ 主循环
+    def tick(self, now_s: int) -> None:
+        mk = self.market
+        self.watch["tick"] += 1
+        if time.time() - self.watch["t0"] >= 30:
+            w = self.watch
+            log.info("状态：%d 秒内特征可用 %d 次，最大 P=%.3f，过阈值 %d，过边际 %d，过深度 %d",
+                     int(time.time() - w["t0"]), w["feat_ok"], w["p_max"], w["p_pass"],
+                     w["edge_pass"], w["size_pass"])
+            self.watch.update({"feat_ok": 0, "p_pass": 0, "edge_pass": 0, "size_pass": 0,
+                               "p_max": 0.0, "t0": time.time()})
+        if mk is None:
+            return
+        sfo = now_s - mk.slot_epoch
+
+        # 1) 成交与结算先跑：必须在入场窗口判断之前，否则 180 秒之后开出/持有的仓位永远等不到结算
+        self._check_pending(now_s)
+        self._close_due(now_s)
+
+        # 2) 策略 B（momentum_lag）：与模型完全独立，自带窗口与风控
+        try:
+            self.lag.tick(now_s, mk, self.books, self.refs)
+        except Exception as e:  # noqa: BLE001
+            self.store.event("lag_error", f"{type(e).__name__}: {e}")
+            log.exception("策略 B tick 异常")
+
+        # 3) 主模型只在 ENTRY_SFO_MAX（180 秒）之前开仓
+        if sfo < 60 or sfo > ENTRY_SFO_MAX:
+            self._drain_pending(now_s, force=True)
+            return
+
+        # 4) 每个 token 推理
+        for tok in mk.tokens:
+            if tok in self.positions:
+                continue
+            f = features(self.tape, tok, now_s, mk.slot_epoch)
+            if f is None:
+                continue
+            self.watch["feat_ok"] += 1
+            p = float(self.model.predict_proba(self._feat_vec(f))[0, 1])
+            bb, bsz, ba, asz = self._book(tok).best()
+            if ba is None or asz is None:
+                continue
+            px = f["px"]
+            if not (0.15 < px < 0.85):
+                continue
+            self.watch["p_max"] = max(self.watch["p_max"], p)
+            if p < P_THR:
+                continue
+            self.watch["p_pass"] += 1
+            if (p - ba) <= self.edge_min:
+                continue
+            self.watch["edge_pass"] += 1
+            if asz < MIN_ASK_SIZE:
+                continue
+            self.watch["size_pass"] += 1
+            book_age = max(0.0, time.time() * 1000 - (self._book(tok).last_evt_ms or now_s * 1000))
+            latency = max(0.0, time.time() * 1000 - now_s * 1000)
+            rec = {"ts": now_s, "slug": mk.slug, "token_id": tok,
+                   "outcome": mk.token_outcome(tok), "sfo": sfo, "stc": 300 - sfo,
+                   "p": round(p, 4), "px": px, "bid": bb, "ask": ba,
+                   "spread": round(ba - bb, 4) if bb is not None else None,
+                   "ask_size": asz, "bid_size": bsz, "feats": f}
+            sid = self.store.add_signal(rec)
+            if sid is None:
+                continue
+            self.n_sig += 1
+            self.pending[sid] = Pending(sid, tok, ba, time.time() + 2.0, latency)
+            self.store.add_execution(sid, expect_price=ba, latency_ms=latency, fill_ok=0,
+                                     fill_price=None, fill_ts=None, slippage=None,
+                                     ask_size_at_signal=asz, note="pending")
+            log.info("信号 #%d %s %s P=%.3f ask=%.2f size=%.0f sfo=%d 延迟=%.0fms 盘口陈旧=%.0fms",
+                     sid, mk.slug[-12:], rec["outcome"], p, ba, asz, sfo, latency, book_age)
+
+    # ------------------------------------------------------------ 成交模拟
+    def _check_pending(self, now_s: int) -> None:
+        for sid in list(self.pending):
+            p = self.pending[sid]
+            bb, bsz, ba, asz = self._book(p.token).best()
+            if ba is None:
+                continue
+            if ba <= p.expect + TICK and (asz or 0) >= self.qty:
+                fill_px = ba
+                self.store.add_execution(
+                    sid, expect_price=p.expect, latency_ms=p.latency_ms, fill_ok=1,
+                    fill_price=fill_px, fill_ts=now_s, slippage=round(fill_px - p.expect, 4),
+                    ask_size_at_signal=asz, note="filled")
+                self.n_fill += 1
+                mk = self.market
+                self.positions[p.token] = Position(
+                    sid=sid, token=p.token, outcome=mk.token_outcome(p.token),
+                    entry=fill_px, entry_ts=now_s, qty=self.qty)
+                log.info("成交 #%d %s @%.3f（信号价 %.3f，滑点 %+.3f）",
+                         sid, mk.token_outcome(p.token), fill_px, p.expect, fill_px - p.expect)
+                del self.pending[sid]
+            elif time.time() > p.deadline:
+                self.store.add_execution(
+                    sid, expect_price=p.expect, latency_ms=p.latency_ms, fill_ok=0,
+                    fill_price=None, fill_ts=now_s, slippage=None,
+                    ask_size_at_signal=asz, note="missed_2s")
+                del self.pending[sid]
+
+    def _drain_pending(self, now_s: int, force: bool = False) -> None:
+        for sid, p in list(self.pending.items()):
+            self.store.add_execution(sid, expect_price=p.expect, latency_ms=p.latency_ms, fill_ok=0,
+                                     fill_price=None, fill_ts=now_s, slippage=None,
+                                     ask_size_at_signal=None, note="window_end")
+            del self.pending[sid]
+
+    # ------------------------------------------------------------ 结算
+    def _close_due(self, now_s: int) -> None:
+        for tok, pos in list(self.positions.items()):
+            bb, bsz, ba, asz = self._book(tok).best()
+            if bb:
+                pos.bid_best = max(pos.bid_best, bb)
+                pos.bid_worst = min(pos.bid_worst, bb)
+                pos.path.append(round(bb, 4))
+            if now_s - pos.entry_ts < HOLD_S and now_s < self.market.end_epoch - 2:
+                continue
+            exit_bid = bb if bb else pos.entry - TICK
+            gross = exit_bid - pos.entry
+            fee = 2 * FEE_RATE * pos.entry * (1 - pos.entry)
+            self.store.add_outcome(
+                pos.sid, entry_ts=pos.entry_ts, exit_ts=now_s, entry=pos.entry,
+                exit_bid=exit_bid, hold_s=now_s - pos.entry_ts, gross=round(gross, 4),
+                fee=round(fee, 4), net=round(gross - fee, 4),
+                mfe=round(pos.bid_best - pos.entry, 4), mae=round(pos.bid_worst - pos.entry, 4),
+                exit_kind="timeout" if now_s < self.market.end_epoch - 2 else "window_end")
+            self.n_closed += 1
+            log.info("结算 #%d %s 买入 %.3f 卖出 %.3f 净 %+.4f",
+                     pos.sid, pos.outcome, pos.entry, exit_bid, gross - fee)
+            del self.positions[tok]
+
+
+# ---------------------------------------------------------------- 数据管道
+async def ws_loop(engine: Engine, stop: asyncio.Event) -> None:
+    import websockets
+
+    books, tape = engine.books, engine.tape
+    while not stop.is_set():
+        mk = engine.market
+        if mk is None:
+            await asyncio.sleep(1)
+            continue
+        try:
+            async with websockets.connect(WS_MARKET, open_timeout=15, ping_interval=None,
+                                          max_queue=None) as ws:
+                await ws.send(json.dumps({"type": "market", "assets_ids": mk.tokens,
+                                          "custom_feature_enabled": True}))
+                engine.store.event("ws", f"subscribed {mk.slug}")
+                last_ping = time.time()
+                while not stop.is_set() and time.time() < mk.end_epoch + 5:
+                    try:
+                        raw = await asyncio.wait_for(ws.recv(), timeout=2.0)
+                    except asyncio.TimeoutError:
+                        if time.time() - last_ping > 10:
+                            await ws.send("PING")
+                            last_ping = time.time()
+                        continue
+                    if raw == "PONG":
+                        continue
+                    msg = json.loads(raw)
+                    for it in (msg if isinstance(msg, list) else [msg]):
+                        _handle(it, engine)
+                    if time.time() - last_ping > 10:
+                        await ws.send("PING")
+                        last_ping = time.time()
+        except Exception as e:  # noqa: BLE001
+            engine.store.event("ws_error", f"{type(e).__name__}: {e}")
+            log.warning("WS 断开：%s，2 秒后重连", e)
+            await asyncio.sleep(2)
+
+
+def _handle(it: dict, engine: Engine) -> None:
+    et = it.get("event_type")
+    tok = it.get("asset_id")
+    if et == "book" and tok:
+        b = engine._book(tok)
+        b.apply_book(it.get("bids") or [], it.get("asks") or [])
+        b.last_evt_ms = int(it.get("timestamp") or time.time() * 1000)
+    elif et == "price_change":
+        ts = int(it.get("timestamp") or time.time() * 1000)
+        for pc in it.get("price_changes") or []:
+            t = pc.get("asset_id")
+            if not t:
+                continue
+            try:
+                engine._book(t).apply_change(pc.get("side", "BUY"), float(pc.get("price", 0)),
+                                             float(pc.get("size", 0)))
+                engine._book(t).last_evt_ms = ts
+            except (TypeError, ValueError):
+                continue
+    elif et == "last_trade_price" and tok:
+        ts = int(it.get("timestamp") or time.time() * 1000)
+        try:
+            engine.tape.add(tok, ts // 1000, it.get("side", "BUY"), float(it.get("price", 0)),
+                            float(it.get("size", 0)), "", key=None)
+        except (TypeError, ValueError):
+            pass
+
+
+async def trades_loop(engine: Engine, stop: asyncio.Event, interval: float = 2.0) -> None:
+    while not stop.is_set():
+        mk = engine.market
+        if mk is not None:
+            try:
+                url = f"{TRADES}?condition={mk.condition_id}&limit=200"
+                rows = await to_thread(_get_json, url)
+                for r in rows:
+                    try:
+                        engine.tape.add(r["token_id"], int(r["timestamp"]), r["side"],
+                                        float(r["price"]), float(r["size"]),
+                                        r.get("proxy_wallet", ""),
+                                        key=f'{r.get("transaction_hash","")}|{r["timestamp"]}|{r["token_id"]}')
+                    except (KeyError, TypeError, ValueError):
+                        continue
+            except Exception as e:  # noqa: BLE001
+                engine.store.event("trades_error", f"{type(e).__name__}: {e}")
+        await asyncio.sleep(interval)
+
+
+async def engine_loop(engine: Engine, stop: asyncio.Event) -> None:
+    while not stop.is_set():
+        now = int(time.time())
+        try:
+            engine.tick(now)
+            if now % 30 == 0:                     # 长期运行：裁掉 400 秒前的逐笔与去重键
+                engine.tape.prune(now - 400)
+        except Exception as e:  # noqa: BLE001
+            engine.store.event("engine_error", f"{type(e).__name__}: {e}")
+            log.exception("tick 异常")
+        await asyncio.sleep(max(0.2, 1.0 - (time.time() - now)))
+
+
+async def discovery_loop(engine: Engine, store: Store, stop: asyncio.Event) -> None:
+    while not stop.is_set():
+        mk = engine.market
+        now = int(time.time())
+        if mk is None or now >= mk.end_epoch - 3:
+            nxt = await to_thread(discover)
+            if nxt is not None and (mk is None or nxt.slug != mk.slug):
+                engine.market = nxt
+                engine.books.clear()
+                engine.tape.rows.clear()
+                engine.tape.seen.clear()
+                store.upsert_market(nxt.slug, nxt.condition_id, nxt.slot_epoch, nxt.end_epoch,
+                                    nxt.tokens[0], nxt.tokens[1])
+                log.info("切换市场 %s（剩余 %ds）", nxt.slug, nxt.end_epoch - now)
+        await asyncio.sleep(5)
+
+
+# ---------------------------------------------------------------- 入口
+async def run(minutes: float, qty: float, edge: float = 0.0, db: str = "") -> None:
+    model, meta = load_model()
+    store = Store(Path(db) if db else DB_PATH)
+    engine = Engine(model, meta, store, {}, Tape(), qty=qty,
+                    edge_min=edge if edge > 0 else EDGE_MIN)
+    order = meta["feats"]
+    log.info("模型就绪：%d 特征 / P95 阈值 %.3f / 每笔 %.0f 股 / 目标 %s",
+             len(order), engine.meta["p_thr_95"], qty,
+             f"{minutes:.0f} 分钟" if minutes else "常驻（手动停止）")
+
+    stop = asyncio.Event()
+    tasks = [asyncio.create_task(c) for c in (
+        ws_loop(engine, stop),
+        trades_loop(engine, stop),
+        engine_loop(engine, stop),
+        discovery_loop(engine, store, stop),
+        refs_loop(engine.refs, stop),
+    )]
+    t_end = time.time() + minutes * 60 if minutes else float("inf")
+    try:
+        while time.time() < t_end and not stop.is_set():
+            await asyncio.sleep(5)
+    finally:
+        stop.set()
+        for t in tasks:
+            t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        s = store.summary()
+        log.info("结束：信号 %d / 成交 %d / 结算 %d / 平均净 %s / 合计净 %s / 胜率 %s",
+                 s["signals"], s["filled"], s["closed"],
+                 f"{s['avg_net']:+.4f}" if s["avg_net"] is not None else "—",
+                 f"{s['sum_net']:+.4f}" if s["sum_net"] is not None else "—",
+                 f"{s['win_rate']:.1%}" if s["win_rate"] is not None else "—")
+        for name, v in store.by_strategy().items():
+            log.info("  [%s] 信号 %d / 结算 %d / 平均净 %s / 合计净 %s / 胜率 %s",
+                     name, v["signals"], v["closed"],
+                     f"{v['avg_net']:+.4f}" if v["avg_net"] is not None else "—",
+                     f"{v['sum_net']:+.4f}" if v["sum_net"] is not None else "—",
+                     f"{v['win_rate']:.1%}" if v["win_rate"] is not None else "—")
+        store.close()
+
+
+def preflight() -> int:
+    """启动前自检：把所有可能让进程静默退出的原因一次性打印出来。"""
+    ok = True
+    print(f"python      : {sys.version.split()[0]} ({sys.executable})")
+    print(f"工作目录    : {Path.cwd()}")
+    print(f"仓库根目录  : {Path(__file__).resolve().parents[1]}")
+    print(f"日志目录    : {LOG_DIR}")
+    print(f"数据库      : {DB_PATH}")
+
+    for mod in ("numpy", "lightgbm", "websockets"):
+        try:
+            m = __import__(mod)
+            print(f"依赖 {mod:10s}: OK {getattr(m, '__version__', '')}")
+        except Exception as e:  # noqa: BLE001
+            ok = False
+            print(f"依赖 {mod:10s}: 缺失/异常 -> {type(e).__name__}: {e}")
+
+    try:
+        model, meta = load_model()
+        x = np.array([[60.0, 240.0, 0.5] + [0.0] * 21], dtype=float)
+        p = model.predict_proba(x)[0, 1]
+        print(f"模型加载    : OK  {len(meta['feats'])} 特征 / P95 阈值 {meta.get('p_thr_95', 0):.3f} / 测试 P={p:.4f}")
+    except BaseException as e:  # noqa: BLE001
+        ok = False
+        print(f"模型加载    : 失败 -> {e}")
+
+    d = LOG_DIR
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+        (d / ".write_test").write_text("ok", encoding="utf-8")
+        (d / ".write_test").unlink()
+        print("日志目录写入: OK")
+    except OSError as e:
+        ok = False
+        print(f"日志目录写入: 失败 -> {e}")
+
+    try:
+        st = Store(DB_PATH)
+        st.close()
+        print("数据库打开  : OK")
+    except Exception as e:  # noqa: BLE001
+        ok = False
+        print(f"数据库打开  : 失败 -> {type(e).__name__}: {e}")
+
+    from refs import REF_URL
+
+    import urllib.request
+
+    def ping(name, url, parse=None):
+        nonlocal ok
+        t0 = time.time()
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "pm-shadow/1.0"})
+            with urllib.request.urlopen(req, timeout=10) as r:
+                body = r.read()
+                code = r.status
+            extra = parse(body) if parse else ""
+            print(f"网络 {name:10s}: OK {code} {time.time()-t0:.2f}s {extra}")
+            return body
+        except Exception as e:  # noqa: BLE001
+            ok = False
+            print(f"网络 {name:10s}: 失败 -> {type(e).__name__}: {e}")
+            return None
+
+    from common import GAMMA
+
+    body = ping("Gamma", GAMMA + f"btc-updown-5m-{int(time.time()) // SLOT_S * SLOT_S}")
+    cid = ""
+    if body:
+        try:
+            rows = json.loads(body)
+            mk = rows[0] if isinstance(rows, list) else rows
+            cid = mk.get("conditionId") or (mk.get("raw") or {}).get("conditionId", "")
+            print(f"  当前市场   : slug={mk.get('slug')} condition={cid[:16]}...")
+        except Exception as e:  # noqa: BLE001
+            print(f"  市场解析   : {type(e).__name__}: {e}")
+    ping("Binance参考价", REF_URL, lambda b: f"rows={len(json.loads(b))}")
+    if cid:
+        ping("Polymarket成交", f"{TRADES}?condition={cid}&limit=1",
+             lambda b: f"rows={len(json.loads(b))}")
+
+    print("自检结果    :", "通过" if ok else "失败（先修上面标失败的项目）")
+    return 0 if ok else 1
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Polymarket BTC 5m 影子交易")
+    ap.add_argument("--minutes", type=float, default=0.0, help="运行时长（分钟），0=一直跑到手动停止")
+    ap.add_argument("--qty", type=float, default=50.0, help="模拟下单股数")
+    ap.add_argument("--pmin", type=float, default=0.0, help="调试用：覆盖概率阈值（0=用模型 P95）")
+    ap.add_argument("--edge", type=float, default=0.0, help="调试用：覆盖最小边际（0=用默认 0.02）")
+    ap.add_argument("--db", type=str, default="", help="调试用：指定数据库路径")
+    ap.add_argument("--check", action="store_true", help="只做启动前自检，不联网订阅行情")
+    ap.add_argument("--verbose", action="store_true")
+    a = ap.parse_args()
+    if a.check:
+        return preflight()
+    if a.verbose:
+        log.setLevel(10)
+    if a.pmin > 0:
+        import common
+
+        common.P_THR_OVERRIDE = a.pmin
+        log.warning("调试模式：概率阈值被强制为 %.2f（正式运行请去掉 --pmin）", a.pmin)
+    try:
+        asyncio.run(run(a.minutes, a.qty, edge=a.edge, db=a.db))
+        return 0
+    except KeyboardInterrupt:
+        log.info("收到中断，退出")
+        return 0
+    except SystemExit:
+        raise
+    except BaseException:
+        tb = traceback.format_exc()
+        print(tb, file=sys.stderr, flush=True)
+        try:
+            LOG_DIR.mkdir(parents=True, exist_ok=True)
+            with (LOG_DIR / "crash.log").open("a", encoding="utf-8") as fh:
+                fh.write(f"\n=== {time.strftime('%Y-%m-%d %H:%M:%S')} ===\n{tb}\n")
+        except OSError:
+            pass
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
