@@ -1,0 +1,6 @@
+# 仅重训/导出模型时需要（daemon 运行不需要 pandas / pyarrow / scikit-learn / joblib）。
+-r requirements.txt
+pandas==3.1.2
+pyarrow==26.0.1
+scikit-learn==1.10.0
+joblib==1.6.0
